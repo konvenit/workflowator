@@ -33,6 +33,10 @@
 # - ghcr.io/<owner>/<app>-ci-cache: the BuildKit cache, one tag per branch and target.
 #   Every branch writes its own and reads it together with the default branch's.
 #
+# Pull requests are also checked for drops that break a rolling deploy (the column drops
+# job, off by column_drop_check: false): a column may only be dropped once the base branch
+# ignores it, and a table once the base branch has no model for it.
+#
 # Each matrix entry takes:
 #   name            job name
 #   cmd             command run in the app container
@@ -130,6 +134,11 @@ on:
         required: false
         default: 100
         type: number
+      column_drop_check:
+        description: On pull requests, fail when db/schema.rb loses a column that the base branch does not list in ignored_columns, or a table that it still has a model for
+        required: false
+        default: true
+        type: boolean
 
     secrets:
       makandra_registry_user:
@@ -433,6 +442,186 @@ jobs:
       run: |
         docker rm -f "$APP" || true
         docker compose down
+
+  # Production deploys roll: the pods of the old release keep serving requests while the
+  # migrations of the new one run. Active Record caches the columns of a table and lists
+  # them in every INSERT and SELECT of a model, so an old pod fails as soon as a column of
+  # one of its models is gone. A column can therefore only be dropped once the deployed
+  # code ignores it:
+  #
+  #   1. deploy: add the column to ignored_columns of its model
+  #   2. deploy: the migration that drops it
+  #
+  # and a table only once the deployed code has no model for it. The base branch of the
+  # pull request stands in for the deployed code.
+  #
+  # The check compares db/schema.rb where the branch forked off with its head, so it sees
+  # every way of dropping (remove_column, change_table, raw SQL, renames). It maps the
+  # tables to the files in app/models by their annotaterb header ("# Table name: shops")
+  # or a literal self.table_name, and reads the literal lists of ignored_columns with
+  # Prism, without loading the app: it runs outside the test image, which has no git
+  # history. A drop that is safe although the check reports it (a model that computes its
+  # ignored_columns, a column only raw SQL used) is allowed by a comment in a migration
+  # of the branch:
+  #
+  #   # column_drop_check: allow shops.some_column
+  #   # column_drop_check: allow some_table
+  column_drops:
+    if: ${{ inputs.column_drop_check && !inputs.skip_tests && github.event_name == 'pull_request' }}
+    name: column drops
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v7
+      with:
+        ref: ${{ github.event.pull_request.head.sha }}
+        # the base branch and the fork point
+        fetch-depth: 0
+
+    - name: Set up Ruby
+      uses: ruby/setup-ruby@v1
+      with:
+        # Prism is part of Ruby from 3.3 on. Not the app's Ruby: the check needs no gems
+        ruby-version: "3.4"
+        bundler: none
+
+    - name: Check dropped columns and tables
+      env:
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      run: |
+        ruby - <<'RUBY'
+        require "open3"
+        require "prism"
+        require "set"
+
+        SCHEMA = "db/schema.rb"
+        ALLOW_PATTERN = /#\s*column_drop_check:\s*allow\s+(\w+(?:\.\w+)?)/
+        NOT_COLUMNS = %w[index check_constraint exclusion_constraint unique_constraint].freeze
+
+        def git(*args, allow_failure: false)
+          output, error, status = Open3.capture3("git", *args)
+          return nil if allow_failure && !status.success?
+          abort "git #{args.join(' ')} failed: #{error}" unless status.success?
+          output.force_encoding(Encoding::UTF_8)
+        end
+
+        # { table => [column, ...] } of the create_table blocks of a db/schema.rb
+        def schema_columns(schema)
+          tables = {}
+          current = nil
+          schema.each_line do |line|
+            if (match = line.match(/^\s*create_table "([^"]+)"/))
+              current = tables[match[1]] = []
+            elsif current && line.match?(/^\s*end\s*$/)
+              current = nil
+            elsif current && (match = line.match(/^\s*t\.(\w+) "([^"]+)"/)) && !NOT_COLUMNS.include?(match[1])
+              current << match[2]
+            end
+          end
+          tables
+        end
+
+        # The table a file of app/models maps to, and the columns its ignored_columns list
+        Model = Struct.new(:path, :table, :ignored_columns, :computed_ignores)
+
+        def model(path, source)
+          tree = Prism.parse(source).value
+          table = source[/^# Table name: (\w+)/, 1]
+          ignored = []
+          computed = []
+          nodes = [tree]
+          while (node = nodes.shift)
+            nodes.concat(node.compact_child_nodes)
+            next unless node.is_a?(Prism::CallNode) || node.is_a?(Prism::CallOperatorWriteNode)
+
+            if node.is_a?(Prism::CallNode) && node.name == :table_name= && node.arguments&.arguments&.first.is_a?(Prism::StringNode)
+              table ||= node.arguments.arguments.first.unescaped
+            end
+            # self.ignored_columns += [...] or self.ignored_columns = [...]
+            value = if node.is_a?(Prism::CallOperatorWriteNode)
+                      node.value if node.read_name == :ignored_columns
+                    elsif node.name == :ignored_columns=
+                      node.arguments&.arguments&.first
+                    end
+            next unless value
+
+            literals = value.is_a?(Prism::ArrayNode) &&
+                       value.elements.map { |element| element.unescaped if element.is_a?(Prism::StringNode) || element.is_a?(Prism::SymbolNode) }
+            if literals && literals.none?(&:nil?)
+              ignored.concat(literals)
+            else
+              computed << value.slice
+            end
+          end
+          Model.new(path, table, ignored, computed) if table
+        end
+
+        base = ENV.fetch("BASE_SHA", "origin/master")
+        head = ENV.fetch("HEAD_SHA", "HEAD")
+        fork_point = git("merge-base", base, head).strip
+        base_schema = git("show", "#{fork_point}:#{SCHEMA}", allow_failure: true)
+        head_schema = git("show", "#{head}:#{SCHEMA}", allow_failure: true)
+        unless base_schema && head_schema
+          puts "No #{SCHEMA} on both sides of the branch, nothing to check."
+          exit
+        end
+
+        base_tables = schema_columns(base_schema)
+        head_tables = schema_columns(head_schema)
+        dropped_tables = (base_tables.keys - head_tables.keys).sort
+        dropped_columns = (base_tables.keys & head_tables.keys).sort.flat_map do |table|
+          (base_tables[table] - head_tables[table]).sort.map { |column| [table, column] }
+        end
+        dropped = dropped_tables.map { |table| "table #{table}" } + dropped_columns.map { |table, column| "column #{table}.#{column}" }
+        if dropped.empty?
+          puts "The branch drops no columns or tables."
+          exit
+        end
+        puts "The branch drops: #{dropped.join(', ')}"
+
+        migrations = git("diff", "--name-only", "--diff-filter=A", fork_point, head, "--", "db/migrate").lines(chomp: true).sort
+                     .to_h { |path| [path, git("show", "#{head}:#{path}")] }
+        allowed = migrations.values.flat_map { |source| source.scan(ALLOW_PATTERN).flatten }.to_set
+        models = git("ls-tree", "-r", "--name-only", base, "--", "app/models").lines(chomp: true).grep(/\.rb\z/)
+                 .filter_map { |path| model(path, git("show", "#{base}:#{path}")) }
+
+        # The migration that drops it, for the annotation on the pull request
+        migration_of = lambda do |table, name|
+          migrations.keys.find { |path| migrations[path].include?(table) && migrations[path].include?(name) } ||
+            migrations.keys.find { |path| migrations[path].include?(name) } || SCHEMA
+        end
+
+        violations = []
+        dropped_tables.each do |table|
+          owners = models.select { |model| model.table == table }
+          next if allowed.include?(table) || owners.empty?
+
+          violations << [migration_of.(table, table),
+                         "The table #{table} is dropped, but the base branch still has a model for it (#{owners.map(&:path).join(', ')}). " \
+                         "Remove the model in an earlier deploy, then drop the table."]
+        end
+        dropped_columns.each do |table, column|
+          owners = models.select { |model| model.table == table }
+          next if allowed.include?("#{table}.#{column}") || owners.empty? || owners.any? { |model| model.ignored_columns.include?(column) }
+
+          message = "The column #{table}.#{column} is dropped, but the base branch does not ignore it in #{owners.map(&:path).join(', ')}. " \
+                    "Add it to ignored_columns in an earlier deploy, then drop it."
+          computed = owners.flat_map(&:computed_ignores)
+          unless computed.empty?
+            message += " ignored_columns is also computed there (#{computed.join('; ')}), which this check cannot evaluate: " \
+                       "if that ignores the column, add `# column_drop_check: allow #{table}.#{column}` to the migration."
+          end
+          violations << [migration_of.(table, column), message]
+        end
+
+        violations.each do |file, message|
+          puts ENV["GITHUB_ACTIONS"] ? "::error file=#{file},title=Unsafe drop for a rolling deploy::#{message}" : "#{file}: #{message}"
+        end
+        exit 1 unless violations.empty?
+        RUBY
 
   checks:
     needs: build
